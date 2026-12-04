@@ -1,0 +1,29 @@
+# Local Python virtual environment (auto-created per machine)
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# Generated renders, downloads, keyframes, and analysis
+output/*
+!output/.gitkeep
+
+# Local input videos (keep user/team footage private and out of Git)
+inputs/raw/*
+!inputs/raw/.gitkeep
+inputs/reference/*
+!inputs/reference/.gitkeep
+*.mp4
+*.mov
+*.mkv
+*.avi
+*.webm
+*.m4v
+*.mts
+*.m2ts
+*.wmv
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
