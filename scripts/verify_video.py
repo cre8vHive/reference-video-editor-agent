@@ -11,7 +11,7 @@ from analyze_videos import measure_loudness, probe_video
 from media_env import get_ffmpeg_binaries, run_cmd
 
 
-def verify_video_file(video_path: Path, reference_path: Optional[Path] = None, max_av_drift: float = 0.15) -> Dict[str, Any]:
+def verify_video_file(video_path: Path, reference_path: Optional[Path] = None, max_av_drift: float = 0.15, target=None) -> Dict[str, Any]:
     ffmpeg, ffprobe = get_ffmpeg_binaries()
     if not video_path.exists():
         raise FileNotFoundError(f"Video file not found: {video_path}")
@@ -39,9 +39,8 @@ def verify_video_file(video_path: Path, reference_path: Optional[Path] = None, m
     }
 
     ref_comparison = None
-    if reference_path and reference_path.exists():
-        ref_meta = probe_video(ffprobe, reference_path)
-        rv = ref_meta["video"]
+    if target or (reference_path and reference_path.exists()):
+        rv = target or probe_video(ffprobe, reference_path)["video"]
         vv = meta["video"]
         ref_comparison = {
             "resolution_match": (vv["width"] == rv["width"] and vv["height"] == rv["height"]),
@@ -51,9 +50,12 @@ def verify_video_file(video_path: Path, reference_path: Optional[Path] = None, m
             "target_fps": rv["fps"],
             "actual_fps": vv["fps"],
         }
-        checks["matches_reference_resolution"] = ref_comparison["resolution_match"]
-        checks["matches_reference_fps"] = ref_comparison["fps_match"]
+        checks["matches_target_resolution"] = ref_comparison["resolution_match"]
+        checks["matches_target_fps"] = ref_comparison["fps_match"]
 
+    level = loudness.get("integrated_lufs")
+    goal = float((target or {}).get("audio_lufs", -14))
+    checks["loudness_within_1_lu"] = level is not None and abs(level-goal) <= 1
     passed = all(checks.values())
     return {
         "passed": passed,
@@ -75,7 +77,9 @@ def main() -> int:
     parser.add_argument("--reference", type=Path, default=None, help="Optional reference video to compare specs against.")
     parser.add_argument("--max-drift", type=float, default=0.15, help="Max allowed A/V duration drift in seconds.")
     parser.add_argument("--json", action="store_true", help="Output JSON.")
+    parser.add_argument("--edl", type=Path, help="Compare against the planned export target")
     args = parser.parse_args()
+    target = json.loads(args.edl.read_text(encoding="utf-8"))["target"] if args.edl else None
 
     result = verify_video_file(args.video.resolve(), args.reference.resolve() if args.reference else None, args.max_drift)
     if args.json:

@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import tempfile
+from importlib.util import find_spec
+from finishing import filters, caption_video, subtitles, upscale
 import json
 import math
 import re
@@ -184,6 +187,10 @@ def normalize_clip(
 
     vf = build_video_scale_filter(width, height, fps, aspect_mode, speed)
 
+    extra = filters(clip, target, out_dur)
+    if extra:
+        vf += "," + extra
+
     # Optional individual clip fade-in / fade-out (dip to black)
     t_in = clip.get("transition_in") or {}
     t_out = clip.get("transition_out") or {}
@@ -205,6 +212,8 @@ def normalize_clip(
         f"{start:.4f}",
         "-t",
         f"{raw_dur:.4f}",
+        # Avoid a decoder stall on short H.264 trims with FFmpeg 8.
+        "-threads", "1",
         "-i",
         str(source),
     ]
@@ -243,6 +252,7 @@ def normalize_clip(
 
         af_parts.append(f"aresample={sr}")
         af_parts.append("asetpts=PTS-STARTPTS")
+        af_parts.append(f"apad=whole_dur={out_dur:.4f}")
         af_parts.append(f"atrim=0:{out_dur:.4f}")
 
         cmd += [
@@ -394,7 +404,7 @@ def assemble_clips(
 
             filter_lines = []
             for i in range(len(normalized_clips)):
-                filter_lines.append(f"[{i}:v]settb=AVTB,fps={fps:.6g}[v{i}]")
+                filter_lines.append(f"[{i}:v]fps={fps:.6g},settb=AVTB[v{i}]")
                 filter_lines.append(f"[{i}:a]aformat=sample_rates={sr}:channel_layouts={'stereo' if ch == 2 else 'mono'}[a{i}]")
 
             cur_v = "v0"
@@ -406,9 +416,12 @@ def assemble_clips(
                 tr_type = tr.get("type", "cut")
                 tr_dur = float(tr.get("duration", 0.0))
                 if tr_type not in VALID_XFADES or tr_dur <= 0.01:
-                    # Near-zero hard cut via minimal fade or concat fallback -> use 0.01s fade
-                    tr_type = "fade"
-                    tr_dur = 0.02
+                    filter_lines.append(
+                        f"[{cur_v}][{cur_a}][v{i}][a{i}]concat=n=2:v=1:a=1[join{i}][ax{i}];[join{i}]fps={fps:.6g},settb=AVTB[vx{i}]"
+                    )
+                    cur_v, cur_a = f"vx{i}", f"ax{i}"
+                    cur_dur += normalized_clips[i]["duration"]
+                    continue
 
                 next_dur = normalized_clips[i]["duration"]
                 tr_dur = min(tr_dur, cur_dur * 0.45, next_dur * 0.45)
@@ -526,8 +539,8 @@ def assemble_clips(
                 str(assembled_tmp),
                 "-c:v",
                 "copy",
-                "-c:a",
-                "copy",
+                "-af", f"loudnorm=I={target_i}:TP={target_tp}:LRA={target_lra},aresample={sr}",
+                "-c:a", "aac", "-b:a", "192k",
                 "-movflags",
                 "+faststart",
                 "-shortest",
@@ -540,13 +553,17 @@ def assemble_clips(
         tmp_file.unlink()
 
 
-def main() -> int:
+def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Render output/edl.json into output/final.mp4.")
     parser.add_argument("--edl", type=Path, default=WORKSPACE_ROOT / "output" / "edl.json", help="Path to EDL JSON.")
     parser.add_argument("--out", type=Path, default=WORKSPACE_ROOT / "output" / "final.mp4", help="Output MP4 path.")
     parser.add_argument("--workspace", type=Path, default=WORKSPACE_ROOT, help="Workspace root.")
     parser.add_argument("--dry-run", action="store_true", help="Validate EDL without rendering.")
-    args = parser.parse_args()
+    parser.add_argument("--overwrite", action="store_true", help="Replace an existing output")
+    parser.add_argument("--realesrgan", type=Path, help="Path to trusted realesrgan-ncnn-vulkan executable")
+    args = parser.parse_args(argv)
+    if args.realesrgan and not args.realesrgan.is_file():
+        parser.error("Real-ESRGAN executable not found")
 
     workspace = args.workspace.resolve()
     edl_path = args.edl.resolve()
@@ -564,8 +581,12 @@ def main() -> int:
     if ref_path:
         protected.append(ref_path)
 
+    bg = (edl.get("background_audio") or {}).get("source")
+    if bg:
+        protected.append(resolve_source_path(bg, workspace))
     out_path = ensure_safe_output_path(args.out, protected, workspace)
-    clips_dir = ensure_safe_output_path(out_path.parent / "clips" / ".keep", protected, workspace).parent
+    if out_path.suffix.lower() != ".mp4":
+        raise ValueError("Expected an MP4 output")
 
     ffmpeg, ffprobe = get_ffmpeg_binaries()
 
@@ -588,22 +609,61 @@ def main() -> int:
     target.setdefault("crf", 18)
     target.setdefault("preset", "medium")
 
+    options = edl.get("captions") or {}
+    subtitles(options, target, options.get("cues", []))
+    if options.get("whisper") and not find_spec("faster_whisper"):
+        raise RuntimeError("Install requirements-captions.txt inside .venv for automatic captions")
+    if out_path.exists() and not args.overwrite:
+        raise FileExistsError(f"Choose another output or explicitly pass --overwrite: {out_path}")
+    for clip, path in zip(clips, protected):
+        if not path.is_file():
+            raise FileNotFoundError(path)
+        if not 0.001 <= float(clip.get("speed", 1)) <= 1000:
+            raise ValueError("Invalid speed")
+        if args.realesrgan and "end" not in clip:
+            raise ValueError("AI upscaling requires explicit trim endpoints")
+        if "end" in clip and not 0 <= float(clip.get("start", 0)) < float(clip["end"]):
+            raise ValueError("Invalid trim interval")
+        filters(clip, target, 1)
+        if (clip.get("transition_to_next") or {}).get("type", "cut") not in VALID_XFADES | {"cut"}:
+            raise ValueError("Unsupported transition")
     if args.dry_run:
         print(f"EDL valid: {len(clips)} clips -> {out_path} ({target['width']}x{target['height']} @ {target['fps']} fps)")
         return 0
 
     print(f"Rendering {len(clips)} clips to {out_path.name} ({target['width']}x{target['height']} @ {target['fps']} fps, {target['audio_lufs']} LUFS)...")
-    normalized = []
-    for idx, clip in enumerate(clips, start=1):
-        print(f"  [{idx}/{len(clips)}] Normalizing {Path(clip['source']).name} [{clip.get('start', 0)}s -> {clip.get('end')}s]...")
-        normalized.append(normalize_clip(ffmpeg, ffprobe, clip, idx, target, clips_dir, workspace))
+    with tempfile.TemporaryDirectory(dir=out_path.parent) as tmp:
+        clips_dir = Path(tmp)
+        normalized = []
+        for idx, clip in enumerate(clips, start=1):
+            print(f"  [{idx}/{len(clips)}] Normalizing {Path(clip['source']).name} [{clip.get('start', 0)}s -> {clip.get('end')}s]...")
+            if args.realesrgan:
+                source = protected[idx-1]
+                start = float(clip.get("start", 0))
+                length = float(clip["end"]) - start
+                intermediate = clips_dir / "upscaled.mkv"
+                meta = probe_video(ffprobe, source)
+                if start+length > meta["duration_sec"]+.05:
+                    raise ValueError("Trim exceeds source duration")
+                upscale(ffmpeg, args.realesrgan.resolve(), source, intermediate,
+                        start, length, meta["video"]["fps"])
+                clip = dict(clip, source=str(intermediate), start=0, end=length)
+            normalized.append(normalize_clip(ffmpeg, ffprobe, clip, idx, target, clips_dir, workspace))
+            if args.realesrgan:
+                intermediate.unlink()
 
-    print("Assembling final timeline...")
-    assemble_clips(ffmpeg, normalized, out_path, target, edl.get("background_audio"), workspace)
+        print("Assembling final timeline...")
+        assemble_clips(ffmpeg, normalized, clips_dir / "mix.mp4", target, edl.get("background_audio"), workspace)
+
+        result = clips_dir / "mix.mp4"
+        if options.get("cues") or options.get("whisper"):
+            caption_video(ffmpeg, result, clips_dir / "captioned.mp4", options, target)
+            result = clips_dir / "captioned.mp4"
+        result.replace(out_path)
 
     print("Verifying final output with ffprobe...")
-    ver = verify_video_file(out_path, ref_path)
-    ver_path = out_path.parent / "verification.json"
+    ver = verify_video_file(out_path, ref_path, target=target)
+    ver_path = ensure_safe_output_path(out_path.with_suffix(".verification.json") if out_path.name != "final.mp4" else out_path.parent / "verification.json", protected, workspace)
     ver_path.write_text(json.dumps(ver, indent=2), encoding="utf-8")
 
     print(
@@ -611,7 +671,8 @@ def main() -> int:
         f"V={ver['video_duration_sec']}s A={ver['audio_duration_sec']}s "
         f"(drift={ver['av_drift_sec']}s) | Loudness={ver['loudness'].get('integrated_lufs')} LUFS"
     )
-    print(f"Output ready: {out_path}")
+    if ver["passed"]:
+        print(f"Output ready: {out_path}")
     return 0 if ver["passed"] else 1
 
 
