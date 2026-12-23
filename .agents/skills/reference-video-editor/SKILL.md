@@ -1,7 +1,7 @@
 ---
 name: reference-video-editor
 description: >-
-  Automated cross-platform reference-driven video editing agent.
+  Reference video editing, multi-style exports, animated captions, colour matching and 4K.
   Use this skill whenever the user wants to analyze a reference video (local file or URL)
   and raw footage, create a rhythm- and style-matched Edit Decision List (output/edl.json),
   normalize clips to match the reference resolution/FPS/aspect ratio and -14 LUFS audio,
@@ -92,6 +92,24 @@ Then inspect the results thoroughly:
 
 ### Step 4: Draft EDL & Present Edit Plan for Approval
 
+### Style plans, captions and 4K
+
+After analysis and visual contact sheet review, use the workspace Python to run
+`scripts/plan_styles.py --styles reference cinematic viral --enhance --4k`.
+Read each `output/styles/<style>/edl.json`, check the proposed shot ranges,
+speed, framing, grading and transitions against the contact sheets, and adjust
+as needed. For speech, prefer continuous takes at normal speed. Add timed text
+via `--captions output/cues.json` or use `--whisper tiny` for automatic captions.
+Run `scripts/render_styles.py --styles reference cinematic viral` for dry-run only.
+Present the shot list, overlaps, final runtime, audio, text and export settings
+for approval. Only after approval, repeat that command with `--render`.
+Check each style's `verification.json` before sharing its `final.mp4`.
+Use a fresh `--out output/run2` and corresponding `--plans output/run2` for revisions.
+See README.md for options and limits. For standalone verification of deliberate
+resolution changes use `scripts/verify_video.py VIDEO --edl PLAN`.
+
+### Manual EDL workflow
+
 Choose the editing style based on the user's request and footage type (and preserve both versions under distinct filenames when the user asks for multiple styles):
 - **`single-flow` (default for skits, comedy, dialogue, or continuous takes):** Prefer minimal, unbroken continuous shots (e.g., 1 continuous setup shot → 1 continuous main take) so speech, singing, and reactions flow smoothly with zero abrupt mid-scene cuts. Save to `output/edl.json` → `output/final.mp4`.
 - **`making-video` style (when the user asks for "making video style", "BTS", or "montage"):** Use a rapid-cut highlight montage (~6–12 punchy `1.0s–2.7s` clips selected from the strongest visual & audio energy peaks across the raw footage). Save to `output/edl_making_video.json` → `output/making_video.mp4` (preserving `output/final.mp4` when both versions exist).
@@ -169,4 +187,4 @@ This automatically normalizes every selected clip to the reference video's resol
 <VENV_PYTHON> scripts/verify_video.py output/final.mp4 --reference "<REF_LOCAL_PATH>"
 ```
 
-Confirm all checks **PASS** (non-empty, valid video & audio streams, resolution & FPS match reference, A/V drift <= 0.15s, zero FFmpeg decode errors, `-14 LUFS` loudness), then report the summary and clickable link to the rendered video.
+Confirm all checks **PASS** (non-empty, valid video & audio streams, resolution & FPS match the approved export target, A/V drift <= 0.15s, zero FFmpeg decode errors, `-14 LUFS` loudness), then report the summary and clickable link to the rendered video.
